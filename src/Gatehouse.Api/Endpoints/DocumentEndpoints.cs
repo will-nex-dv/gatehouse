@@ -110,5 +110,63 @@ public static class DocumentEndpoints
 
             return Results.Created($"/api/documents/{document.Id}", response);
         });
+
+        group.MapPost("/{id:guid}/approve", async (
+            Guid id,
+            ClaimsPrincipal user,
+            GatehouseDbContext db,
+            ITenantProvider tenantProvider) =>
+        {
+            var userIdClaim = user.FindFirstValue("sub");
+            if (tenantProvider.CurrentOrganizationId is null ||
+                !Guid.TryParse(userIdClaim, out var approverId))
+            {
+                return Results.Forbid();
+            }
+
+            // Tracked query (no AsNoTracking) so EF Core persists state changes.
+            // Global Query Filter returns null for missing or cross-tenant documents -> 404.
+            var document = await db.Documents.SingleOrDefaultAsync(d => d.Id == id);
+            if (document is null)
+            {
+                return Results.NotFound();
+            }
+
+            // Separation of Duties: creators cannot approve their own documents.
+            if (document.CreatedByUserId == approverId)
+            {
+                return Results.Problem(
+                    title: "Separation of duties violation",
+                    detail: "Document creators cannot approve their own documents.",
+                    statusCode: StatusCodes.Status403Forbidden);
+            }
+
+            if (document.Status is not (DocumentStatus.Draft or DocumentStatus.PendingApproval))
+            {
+                return Results.Conflict(new
+                {
+                    error = $"Document in status '{document.Status}' cannot be approved."
+                });
+            }
+
+            document.Status = DocumentStatus.Approved;
+            document.ApprovedByUserId = approverId;
+            document.UpdatedAt = DateTime.UtcNow;
+
+            await db.SaveChangesAsync();
+
+            var response = new DocumentResponse(
+                document.Id,
+                document.Title,
+                document.Content,
+                document.Status,
+                document.CreatedByUserId,
+                document.ApprovedByUserId,
+                document.CreatedAt,
+                document.UpdatedAt);
+
+            return Results.Ok(response);
+        })
+        .RequireAuthorization("CanApproveDocuments");
     }
 }
